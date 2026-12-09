@@ -1,0 +1,16 @@
+<resources>
+    <string name="app_name">SimpleKioskBrowser</string>
+    <string name="kiosk_settings">Kiosk settings</string>
+    <string name="dashboard_address">Dashboard address</string>
+    <string name="setup_message">Enter a dashboard address to get started.</string>
+    <string name="invalid_address">Enter a valid HTTP or HTTPS address.</string>
+    <string name="save_address">Open dashboard</string>
+    <string name="reload_page">Reload page</string>
+    <string name="restart_browser">Restart browser</string>
+    <string name="exit_browser">Exit browser</string>
+    <string name="android_settings">Android settings</string>
+    <string name="close_drawer">Close settings</string>
+    <string name="load_error">Could not load the page. Check Wi-Fi and the dashboard address.</string>
+    <string name="renderer_error">The browser stopped responding. Try again to reopen the dashboard.</string>
+    <string name="retry">Try again</string>
+</resources>
