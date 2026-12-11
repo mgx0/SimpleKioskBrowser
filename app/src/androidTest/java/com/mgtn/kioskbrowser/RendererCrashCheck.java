@@ -17,6 +17,7 @@ import android.view.ViewGroup;
 import android.webkit.WebView;
 import android.widget.TextView;
 
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -26,6 +27,8 @@ import java.util.concurrent.TimeUnit;
  */
 public final class RendererCrashCheck extends Instrumentation {
     private static final String RENDERER_ERROR = "The browser stopped responding";
+    private static final String[] REFRESH_KEYS = {"refresh_enabled", "refresh_interval_minutes",
+            "last_refresh_time", "last_refresh_reason", "last_refresh_free_mb"};
 
     private String check;
 
@@ -209,6 +212,7 @@ public final class RendererCrashCheck extends Instrumentation {
         SharedPreferences preferences = getTargetContext().getSharedPreferences("kiosk", MODE_PRIVATE);
         String address = preferences.getString("dashboard_url", null);
         if (address == null) throw new AssertionError("Automatic refresh check needs a saved dashboard address");
+        Map<String, ?> before = preferences.getAll();
         try {
             preferences.edit().putBoolean("refresh_enabled", true).putInt("refresh_interval_minutes", 1).commit();
             Activity activity = startActivitySync(new Intent(getTargetContext(), KioskActivity.class)
@@ -224,7 +228,17 @@ public final class RendererCrashCheck extends Instrumentation {
                 SystemClock.sleep(200);
             }
         } finally {
-            preferences.edit().remove("refresh_interval_minutes").remove("refresh_enabled").commit();
+            // Leave the user's own refresh settings and last-refresh record exactly as they were.
+            SharedPreferences.Editor editor = preferences.edit();
+            for (String key : REFRESH_KEYS) {
+                Object old = before.get(key);
+                if (old == null) editor.remove(key);
+                else if (old instanceof Boolean) editor.putBoolean(key, (Boolean) old);
+                else if (old instanceof Integer) editor.putInt(key, (Integer) old);
+                else if (old instanceof Long) editor.putLong(key, (Long) old);
+                else editor.putString(key, (String) old);
+            }
+            editor.commit();
         }
     }
 
