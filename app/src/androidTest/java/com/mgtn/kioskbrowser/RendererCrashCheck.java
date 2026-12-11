@@ -17,16 +17,29 @@ import android.view.ViewGroup;
 import android.webkit.WebView;
 import android.widget.TextView;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Checks first-run setup or renderer recovery when a dashboard has already been configured. With
- * {@code -e check refresh} it instead checks the automatic refresh (needs a configured dashboard).
+ * {@code -e check refresh} it instead checks the automatic refresh, and with {@code -e check retry}
+ * that a page that failed to load is retried by itself (both need a configured dashboard). A
+ * {@code refresh} run that is killed midway leaves a one-minute interval stored: Save the refresh
+ * settings once in Kiosk settings to put it right. A {@code retry} run that is killed midway leaves
+ * a local address saved: re-enter the dashboard address in Kiosk settings.
  */
 public final class RendererCrashCheck extends Instrumentation {
     private static final String RENDERER_ERROR = "The browser stopped responding";
+    private static final String LOAD_ERROR = "Could not load the page";
     private static final String[] REFRESH_KEYS = {"refresh_enabled", "refresh_interval_minutes",
             "last_refresh_time", "last_refresh_reason", "last_refresh_free_mb"};
 
@@ -45,6 +58,13 @@ public final class RendererCrashCheck extends Instrumentation {
                 checkAutomaticRefresh();
                 result.putString("stream", "\nPASS: Automatic refresh replaced the browser and its renderer"
                         + " without an error message.\n");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
+            if ("retry".equals(check)) {
+                checkLoadRetry();
+                result.putString("stream", "\nPASS: A page that failed to load was retried by itself"
+                        + " and then appeared.\n");
                 finish(Activity.RESULT_OK, result);
                 return;
             }
@@ -205,6 +225,83 @@ public final class RendererCrashCheck extends Instrumentation {
             if (name != null && name.contains("sandboxed_process")) latest = Math.max(latest, info.getTimestamp());
         }
         return latest;
+    }
+
+    /** Points the kiosk at a local port that refuses connections, then starts serving: it must retry by itself. */
+    private void checkLoadRetry() throws Exception {
+        SharedPreferences preferences = getTargetContext().getSharedPreferences("kiosk", MODE_PRIVATE);
+        String original = preferences.getString("dashboard_url", null);
+        if (original == null) throw new AssertionError("Load retry check needs a saved dashboard address");
+        int port;
+        try (ServerSocket reserve = new ServerSocket(0)) {
+            port = reserve.getLocalPort();
+        }
+        AtomicInteger requests = new AtomicInteger();
+        ServerSocket[] server = {null};
+        try {
+            preferences.edit().putString("dashboard_url", "http://127.0.0.1:" + port + "/").commit();
+            Activity activity = startActivitySync(new Intent(getTargetContext(), KioskActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            awaitShownText(activity, LOAD_ERROR, true, 30_000); // nothing listens yet
+            server[0] = new ServerSocket(port);
+            Thread acceptor = new Thread(() -> serve(server[0], requests));
+            acceptor.setDaemon(true);
+            acceptor.start();
+            awaitShownText(activity, LOAD_ERROR, false, 150_000); // the retry reaches the server
+            if (requests.get() == 0) throw new AssertionError("The retry never reached the server");
+        } finally {
+            preferences.edit().putString("dashboard_url", original).commit();
+            if (server[0] != null) {
+                try {
+                    server[0].close();
+                } catch (IOException ignored) {
+                    // Nothing more to do: the check is over.
+                }
+            }
+        }
+    }
+
+    private void awaitShownText(Activity activity, String text, boolean shown, long timeoutMs) {
+        boolean[] showing = {false};
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            runOnMainSync(() -> showing[0] = showsText(activity.findViewById(android.R.id.content), text));
+            if (showing[0] == shown) return;
+            SystemClock.sleep(100);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("\"" + text + "\" was " + (shown ? "never shown" : "still shown"));
+    }
+
+    private void serve(ServerSocket server, AtomicInteger requests) {
+        while (!server.isClosed()) {
+            try {
+                Socket client = server.accept();
+                Thread handler = new Thread(() -> answer(client, requests));
+                handler.setDaemon(true);
+                handler.start();
+            } catch (IOException closed) {
+                return;
+            }
+        }
+    }
+
+    private void answer(Socket client, AtomicInteger requests) {
+        byte[] body = "<html><body>ok</body></html>".getBytes(StandardCharsets.UTF_8);
+        try (Socket socket = client) {
+            BufferedReader in = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            String line = in.readLine();
+            if (line == null) return; // a speculative connection that never sent a request
+            while (line != null && !line.isEmpty()) line = in.readLine();
+            requests.incrementAndGet();
+            OutputStream out = socket.getOutputStream();
+            out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + body.length
+                    + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            out.write(body);
+            out.flush();
+        } catch (IOException ignored) {
+            // The page went away mid-request; the next attempt is a new connection.
+        }
     }
 
     /** With a one-minute interval the kiosk must replace its browser by itself and end the old engine. */

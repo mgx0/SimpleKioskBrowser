@@ -142,4 +142,31 @@ public class RefreshPolicyTest {
         assertEquals(0, p.millisUntilScheduled(7 * HOUR, settings));
         assertEquals(-1, p.millisUntilScheduled(61_000, new RefreshSettings(false, 360, 400)));
     }
+
+    @Test public void aFailedLoadIsRetriedEveryMinute() {
+        RefreshPolicy p = startedAt(0);
+        p.loadFailed(10_000);
+        assertFalse(p.shouldRetryLoad(10_000 + MIN - 1, settings));
+        assertTrue(p.shouldRetryLoad(10_000 + MIN, settings));
+        assertFalse(p.shouldRetryLoad(10_000 + MIN + 1, settings));
+        assertTrue(p.shouldRetryLoad(10_000 + 2 * MIN, settings));
+    }
+
+    @Test public void noFailedLoadMeansNoRetry() {
+        assertFalse(startedAt(0).shouldRetryLoad(HOUR, settings));
+    }
+
+    @Test public void aNewBrowserCancelsPendingRetries() {
+        RefreshPolicy p = startedAt(0);
+        p.loadFailed(0);
+        p.pageStarted(30_000);
+        assertFalse(p.shouldRetryLoad(10 * MIN, settings));
+    }
+
+    @Test public void retriesWaitWhileAutomaticRefreshIsOff() {
+        RefreshPolicy p = startedAt(0);
+        p.loadFailed(0);
+        assertFalse(p.shouldRetryLoad(HOUR, new RefreshSettings(false, 360, 400)));
+        assertTrue(p.shouldRetryLoad(HOUR, settings));
+    }
 }

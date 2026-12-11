@@ -306,6 +306,7 @@ public final class KioskActivity extends Activity {
 
     private void showLoadError(String url) {
         failedUrl = url;
+        refreshPolicy.loadFailed(SystemClock.elapsedRealtime());
         showPanel(R.string.load_error, R.string.retry);
     }
 
@@ -347,9 +348,16 @@ public final class KioskActivity extends Activity {
     private void checkRefresh() {
         if (!visible || browser == null || refreshing || isFinishing() || isDestroyed()
                 || dashboardUrl() == null) return;
+        long now = SystemClock.elapsedRealtime();
+        RefreshSettings settings = refreshSettings();
+        boolean drawerOpen = drawer.getVisibility() == View.VISIBLE;
+        // A page that failed to load (Wi-Fi or Home Assistant down) is retried by itself.
+        if (failedUrl != null && !drawerOpen && refreshPolicy.shouldRetryLoad(now, settings)) {
+            browser.loadUrl(failedUrl);
+            return;
+        }
         long freeMb = memory.tablet().freeMb;
-        RefreshPolicy.Reason reason = refreshPolicy.shouldRefresh(SystemClock.elapsedRealtime(),
-                refreshSettings(), freeMb, lastTouchAt, drawer.getVisibility() == View.VISIBLE);
+        RefreshPolicy.Reason reason = refreshPolicy.shouldRefresh(now, settings, freeMb, lastTouchAt, drawerOpen);
         if (reason != null) refreshBrowser(reason, freeMb);
     }
 
@@ -475,13 +483,13 @@ public final class KioskActivity extends Activity {
                 return browser;
             }
         });
-        drawerContent.addView(refreshPanel.view());
         drawerContent.addView(button(R.string.android_settings, () -> {
             closeDrawer();
             startActivity(new Intent(Settings.ACTION_SETTINGS));
         }));
         drawerContent.addView(button(R.string.close_drawer, this::closeDrawer));
         drawerContent.addView(button(R.string.exit_browser, this::exitBrowser));
+        drawerContent.addView(refreshPanel.view());
 
         drawer.addView(scroll, new FrameLayout.LayoutParams(dp(320), MATCH, Gravity.LEFT));
         root.addView(drawer, new FrameLayout.LayoutParams(MATCH, MATCH));
