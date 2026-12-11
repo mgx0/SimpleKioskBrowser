@@ -10,6 +10,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.format.DateUtils;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -58,6 +59,7 @@ public final class KioskActivity extends Activity {
     };
     private final Runnable refreshingTimeout = this::refreshingTimedOut;
     private MemoryReader memory;
+    private RefreshPanel refreshPanel;
     private FrameLayout root;
     private WebView browser;
     private View errorPanel;
@@ -230,12 +232,14 @@ public final class KioskActivity extends Activity {
         visible = true;
         lastTouchAt = RefreshPolicy.NEVER;
         recoverVisibleBrowser();
+        if (drawer.getVisibility() == View.VISIBLE) refreshPanel.resume();
         handler.removeCallbacks(refreshCheck);
         handler.post(refreshCheck);
     }
 
     @Override protected void onStop() {
         visible = false;
+        refreshPanel.drawerClosed();
         handler.removeCallbacks(refreshCheck);
         CookieManager.getInstance().flush();
         super.onStop();
@@ -319,6 +323,25 @@ public final class KioskActivity extends Activity {
                 preferences.getBoolean(REFRESH_ENABLED, true),
                 preferences.getInt(REFRESH_MINUTES, RefreshSettings.DEFAULT_INTERVAL_MINUTES),
                 preferences.getInt(LOW_MEMORY_MB, RefreshSettings.DEFAULT_LOW_MEMORY_MB));
+    }
+
+    private void saveRefreshSettings(RefreshSettings settings) {
+        preferences.edit()
+                .putBoolean(REFRESH_ENABLED, settings.enabled)
+                .putInt(REFRESH_MINUTES, settings.intervalMinutes)
+                .putInt(LOW_MEMORY_MB, settings.lowMemoryMb)
+                .apply();
+    }
+
+    private String lastRefreshSummary() {
+        long time = preferences.getLong(LAST_REFRESH_TIME, 0);
+        if (time == 0) return null;
+        boolean lowMemory = "low_memory".equals(preferences.getString(LAST_REFRESH_REASON, ""));
+        return getString(R.string.last_refresh,
+                DateUtils.formatDateTime(this, time,
+                        DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_SHOW_TIME | DateUtils.FORMAT_ABBREV_ALL),
+                getString(lowMemory ? R.string.reason_low_memory : R.string.reason_scheduled),
+                DisplayFormat.megabytes(preferences.getLong(LAST_REFRESH_FREE_MB, -1)));
     }
 
     private void checkRefresh() {
@@ -427,6 +450,32 @@ public final class KioskActivity extends Activity {
         drawerContent.addView(button(R.string.save_address, this::saveAddress));
         drawerContent.addView(button(R.string.reload_page, () -> { closeDrawer(); reload(); }));
         drawerContent.addView(button(R.string.restart_browser, this::restartBrowser));
+        refreshPanel = new RefreshPanel(this, new RefreshPanel.Host() {
+            @Override public RefreshSettings settings() {
+                return refreshSettings();
+            }
+
+            @Override public void save(RefreshSettings settings) {
+                saveRefreshSettings(settings);
+            }
+
+            @Override public long pageAgeMillis() {
+                return refreshPolicy.pageAgeMillis(SystemClock.elapsedRealtime());
+            }
+
+            @Override public long millisUntilScheduled() {
+                return refreshPolicy.millisUntilScheduled(SystemClock.elapsedRealtime(), refreshSettings());
+            }
+
+            @Override public String lastRefreshSummary() {
+                return KioskActivity.this.lastRefreshSummary();
+            }
+
+            @Override public WebView browser() {
+                return browser;
+            }
+        });
+        drawerContent.addView(refreshPanel.view());
         drawerContent.addView(button(R.string.android_settings, () -> {
             closeDrawer();
             startActivity(new Intent(Settings.ACTION_SETTINGS));
@@ -446,6 +495,7 @@ public final class KioskActivity extends Activity {
         address.setText(dashboardUrl());
         address.setError(null);
         drawer.setVisibility(View.VISIBLE);
+        refreshPanel.drawerOpened();
         setBrowserAccessibility(false);
         drawerContent.requestFocus();
         drawer.announceForAccessibility(getString(R.string.kiosk_settings));
@@ -455,6 +505,7 @@ public final class KioskActivity extends Activity {
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(address.getWindowToken(), 0);
         address.clearFocus();
         drawer.setVisibility(View.GONE);
+        refreshPanel.drawerClosed();
         setBrowserAccessibility(true);
     }
 

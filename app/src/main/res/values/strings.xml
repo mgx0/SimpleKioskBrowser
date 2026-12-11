@@ -14,4 +14,26 @@
     <string name="renderer_error">The browser stopped responding. Try again to reopen the dashboard.</string>
     <string name="retry">Try again</string>
     <string name="refreshing">Refreshing the dashboard</string>
+    <string name="automatic_refresh">Automatic refresh</string>
+    <string name="refresh_enabled">Refresh the dashboard automatically</string>
+    <string name="refresh_hours_label">Refresh every (hours, 1 to 48)</string>
+    <string name="refresh_memory_label">Refresh early when free memory is below (MB, 0 = off)</string>
+    <string name="save_refresh_settings">Save refresh settings</string>
+    <string name="refresh_settings_saved">Refresh settings saved</string>
+    <string name="invalid_refresh_hours">Enter a whole number from 1 to 48.</string>
+    <string name="invalid_low_memory">Enter 0, or a number from 100 to 2000.</string>
+    <string name="refresh_status">Page open for %1$s, next refresh in about %2$s</string>
+    <string name="refresh_status_off">Automatic refresh is off</string>
+    <string name="refresh_status_no_page">No page is open</string>
+    <string name="last_refresh_none">Last automatic refresh: none yet</string>
+    <string name="last_refresh">Last automatic refresh: %1$s, %2$s, %3$s free</string>
+    <string name="reason_scheduled">timer</string>
+    <string name="reason_low_memory">low memory</string>
+    <string name="memory_title">Memory</string>
+    <string name="memory_tablet">Tablet: %1$s free of %2$s</string>
+    <string name="memory_tablet_swap">Tablet: %1$s free of %2$s, swap %3$s in use</string>
+    <string name="memory_app">This app: %1$s</string>
+    <string name="memory_scripts">Page scripts: %1$s of %2$s (approximate)</string>
+    <string name="memory_scripts_unavailable">Page scripts: not available</string>
+    <string name="memory_note">The browser engine\'s own memory can\'t be read by an app; these are the closest readings.</string>
 </resources>
