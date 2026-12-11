@@ -3,8 +3,11 @@ package com.mgtn.kioskbrowser;
 import static android.content.Context.MODE_PRIVATE;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.app.Instrumentation;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.InputDevice;
@@ -17,16 +20,31 @@ import android.widget.TextView;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-/** Checks first-run setup or renderer recovery when a dashboard has already been configured. */
+/**
+ * Checks first-run setup or renderer recovery when a dashboard has already been configured. With
+ * {@code -e check refresh} it instead checks the automatic refresh (needs a configured dashboard).
+ */
 public final class RendererCrashCheck extends Instrumentation {
+    private static final String RENDERER_ERROR = "The browser stopped responding";
+
+    private String check;
+
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        check = arguments == null ? null : arguments.getString("check");
         start();
     }
 
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
+            if ("refresh".equals(check)) {
+                checkAutomaticRefresh();
+                result.putString("stream", "\nPASS: Automatic refresh replaced the browser and its renderer"
+                        + " without an error message.\n");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             Activity activity = startActivitySync(new Intent(getTargetContext(), KioskActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             String address = getTargetContext().getSharedPreferences("kiosk", MODE_PRIVATE)
@@ -63,6 +81,8 @@ public final class RendererCrashCheck extends Instrumentation {
                         + "addEventListener('touchstart',()=>touches++,{passive:true});</script>",
                 "text/html", "UTF-8", null));
         awaitTouches(web, "0");
+        // Chromium drops touches that arrive before the page's first frame has been painted.
+        SystemClock.sleep(2_000);
 
         long tap = SystemClock.uptimeMillis();
         pointer(tap, MotionEvent.ACTION_DOWN, 500, 450);
@@ -136,19 +156,76 @@ public final class RendererCrashCheck extends Instrumentation {
     }
 
     private WebView awaitDashboard(Activity activity, WebView excluded, String address) {
+        return awaitDashboard(activity, excluded, address, 15_000, false);
+    }
+
+    private WebView awaitDashboard(Activity activity, WebView excluded, String address, long timeoutMs,
+            boolean failOnRendererError) {
         WebView[] dashboard = {null};
-        long deadline = SystemClock.elapsedRealtime() + 15_000;
+        boolean[] errorShown = {false};
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
         do {
             runOnMainSync(() -> {
-                WebView view = findBrowser(activity.findViewById(android.R.id.content));
+                View content = activity.findViewById(android.R.id.content);
+                if (failOnRendererError && showsText(content, RENDERER_ERROR)) errorShown[0] = true;
+                WebView view = findBrowser(content);
                 if (view != null && view != excluded && address.equals(view.getOriginalUrl())) {
                     dashboard[0] = view;
                 }
             });
+            if (errorShown[0]) throw new AssertionError("The crash message was shown during a deliberate refresh");
             if (dashboard[0] != null) return dashboard[0];
             SystemClock.sleep(100);
         } while (SystemClock.elapsedRealtime() < deadline);
         throw new AssertionError(excluded == null ? "Dashboard did not open" : "Renderer was not replaced");
+    }
+
+    private boolean showsText(View view, String text) {
+        if (view == null || !view.isShown()) return false;
+        if (view instanceof TextView && ((TextView) view).getText().toString().contains(text)) return true;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                if (showsText(group.getChildAt(i), text)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Newest exit time of any browser-engine process of this app (Android keeps only 16 records). */
+    private long latestRendererExit() {
+        ActivityManager manager = getTargetContext().getSystemService(ActivityManager.class);
+        long latest = 0;
+        for (ApplicationExitInfo info : manager.getHistoricalProcessExitReasons(
+                getTargetContext().getPackageName(), 0, 0)) {
+            String name = info.getProcessName();
+            if (name != null && name.contains("sandboxed_process")) latest = Math.max(latest, info.getTimestamp());
+        }
+        return latest;
+    }
+
+    /** With a one-minute interval the kiosk must replace its browser by itself and end the old engine. */
+    private void checkAutomaticRefresh() throws InterruptedException {
+        SharedPreferences preferences = getTargetContext().getSharedPreferences("kiosk", MODE_PRIVATE);
+        String address = preferences.getString("dashboard_url", null);
+        if (address == null) throw new AssertionError("Automatic refresh check needs a saved dashboard address");
+        try {
+            preferences.edit().putBoolean("refresh_enabled", true).putInt("refresh_interval_minutes", 1).commit();
+            Activity activity = startActivitySync(new Intent(getTargetContext(), KioskActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            WebView original = awaitDashboard(activity, null, address);
+            long exitBefore = latestRendererExit();
+            awaitDashboard(activity, original, address, 120_000, true);
+            long deadline = SystemClock.elapsedRealtime() + 10_000;
+            while (latestRendererExit() <= exitBefore) {
+                if (SystemClock.elapsedRealtime() > deadline) {
+                    throw new AssertionError("The old browser engine process did not exit");
+                }
+                SystemClock.sleep(200);
+            }
+        } finally {
+            preferences.edit().remove("refresh_interval_minutes").remove("refresh_enabled").commit();
+        }
     }
 
     private WebView findBrowser(View view) {

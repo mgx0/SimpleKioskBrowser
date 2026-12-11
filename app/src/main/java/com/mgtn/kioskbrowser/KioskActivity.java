@@ -5,6 +5,8 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
@@ -34,10 +36,28 @@ import android.widget.TextView;
 
 public final class KioskActivity extends Activity {
     private static final String DASHBOARD_URL = "dashboard_url";
+    private static final String REFRESH_ENABLED = "refresh_enabled";
+    private static final String REFRESH_MINUTES = "refresh_interval_minutes";
+    private static final String LOW_MEMORY_MB = "low_memory_mb";
+    private static final String LAST_REFRESH_TIME = "last_refresh_time";
+    private static final String LAST_REFRESH_REASON = "last_refresh_reason";
+    private static final String LAST_REFRESH_FREE_MB = "last_refresh_free_mb";
+    private static final long REFRESH_CHECK_MS = 30_000;
+    private static final long REFRESHING_PANEL_MAX_MS = 20_000;
     private static final int MATCH = FrameLayout.LayoutParams.MATCH_PARENT;
     private static final int WRAP = FrameLayout.LayoutParams.WRAP_CONTENT;
 
     private final RendererRecovery recovery = new RendererRecovery();
+    private final RefreshPolicy refreshPolicy = new RefreshPolicy();
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable refreshCheck = new Runnable() {
+        @Override public void run() {
+            checkRefresh();
+            handler.postDelayed(this, REFRESH_CHECK_MS);
+        }
+    };
+    private final Runnable refreshingTimeout = this::refreshingTimedOut;
+    private MemoryReader memory;
     private FrameLayout root;
     private WebView browser;
     private View errorPanel;
@@ -55,10 +75,14 @@ public final class KioskActivity extends Activity {
     private boolean discardBrowserState;
     private boolean visible;
     private boolean pendingRendererRecovery;
+    private long lastTouchAt = RefreshPolicy.NEVER;
+    private boolean refreshing;
+    private boolean refreshingPanelShowing;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         preferences = getSharedPreferences("kiosk", MODE_PRIVATE);
+        memory = new MemoryReader(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setDecorFitsSystemWindows(false);
         root = new FrameLayout(this);
@@ -93,7 +117,11 @@ public final class KioskActivity extends Activity {
             @Override public void onPageStarted(WebView web, String url, android.graphics.Bitmap favicon) {
                 if (web != browser) return;
                 failedUrl = null;
-                errorPanel.setVisibility(View.GONE);
+                if (!refreshingPanelShowing) errorPanel.setVisibility(View.GONE);
+            }
+
+            @Override public void onPageFinished(WebView web, String url) {
+                if (web == browser) finishRefreshingPanel();
             }
 
             @Override public void onReceivedError(WebView web, WebResourceRequest request,
@@ -112,11 +140,17 @@ public final class KioskActivity extends Activity {
                 if (web != browser) return true;
                 destroyBrowser();
                 failedUrl = null;
-                errorMessage.setText(R.string.renderer_error);
-                errorAction.setText(R.string.retry);
-                errorPanel.setVisibility(View.VISIBLE);
-                pendingRendererRecovery = !isFinishing() && !discardBrowserState
-                        && recovery.shouldRestart(SystemClock.elapsedRealtime());
+                boolean deliberate = refreshing;
+                refreshing = false;
+                if (deliberate) {
+                    // The refresh ended the renderer on purpose: keep the refreshing panel, spend no crash budget.
+                    recovery.rendererResponsive();
+                    pendingRendererRecovery = !isFinishing() && !discardBrowserState;
+                } else {
+                    showPanel(R.string.renderer_error, R.string.retry);
+                    pendingRendererRecovery = !isFinishing() && !discardBrowserState
+                            && recovery.shouldRestart(SystemClock.elapsedRealtime());
+                }
                 root.post(KioskActivity.this::recoverVisibleBrowser);
                 return true; // The dead WebView was removed and will never be reused.
             }
@@ -146,6 +180,7 @@ public final class KioskActivity extends Activity {
 
     private void attachBrowser() {
         browser = createBrowser();
+        refreshPolicy.pageStarted(SystemClock.elapsedRealtime());
         if (drawer.getVisibility() == View.VISIBLE) setBrowserAccessibility(false);
         root.addView(browser, 0, new FrameLayout.LayoutParams(MATCH, MATCH));
     }
@@ -167,9 +202,7 @@ public final class KioskActivity extends Activity {
         if (url != null) {
             browser.loadUrl(url);
         } else {
-            errorMessage.setText(R.string.setup_message);
-            errorAction.setText(R.string.kiosk_settings);
-            errorPanel.setVisibility(View.VISIBLE);
+            showPanel(R.string.setup_message, R.string.kiosk_settings);
         }
     }
 
@@ -195,21 +228,27 @@ public final class KioskActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         visible = true;
+        lastTouchAt = RefreshPolicy.NEVER;
         recoverVisibleBrowser();
+        handler.removeCallbacks(refreshCheck);
+        handler.post(refreshCheck);
     }
 
     @Override protected void onStop() {
         visible = false;
+        handler.removeCallbacks(refreshCheck);
         CookieManager.getInstance().flush();
         super.onStop();
     }
 
     @Override protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         destroyBrowser();
         super.onDestroy();
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        lastTouchAt = SystemClock.elapsedRealtime();
         int action = event.getActionMasked();
         float density = getResources().getDisplayMetrics().density;
         if (action == MotionEvent.ACTION_DOWN) {
@@ -263,9 +302,81 @@ public final class KioskActivity extends Activity {
 
     private void showLoadError(String url) {
         failedUrl = url;
-        errorMessage.setText(R.string.load_error);
-        errorAction.setText(R.string.retry);
+        showPanel(R.string.load_error, R.string.retry);
+    }
+
+    private void showPanel(int messageRes, int actionRes) {
+        refreshingPanelShowing = false;
+        handler.removeCallbacks(refreshingTimeout);
+        errorMessage.setText(messageRes);
+        errorAction.setText(actionRes);
+        errorAction.setVisibility(View.VISIBLE);
         errorPanel.setVisibility(View.VISIBLE);
+    }
+
+    private RefreshSettings refreshSettings() {
+        return RefreshSettings.sanitized(
+                preferences.getBoolean(REFRESH_ENABLED, true),
+                preferences.getInt(REFRESH_MINUTES, RefreshSettings.DEFAULT_INTERVAL_MINUTES),
+                preferences.getInt(LOW_MEMORY_MB, RefreshSettings.DEFAULT_LOW_MEMORY_MB));
+    }
+
+    private void checkRefresh() {
+        if (!visible || browser == null || refreshing || isFinishing() || isDestroyed()
+                || dashboardUrl() == null) return;
+        long freeMb = memory.tablet().freeMb;
+        RefreshPolicy.Reason reason = refreshPolicy.shouldRefresh(SystemClock.elapsedRealtime(),
+                refreshSettings(), freeMb, lastTouchAt, drawer.getVisibility() == View.VISIBLE);
+        if (reason != null) refreshBrowser(reason, freeMb);
+    }
+
+    // Ends the browser engine's process on purpose so a bloated renderer cannot be reused; the
+    // renderer-gone callback then opens a fresh browser at the saved address (sign-in is kept).
+    private void refreshBrowser(RefreshPolicy.Reason reason, long freeMb) {
+        preferences.edit()
+                .putLong(LAST_REFRESH_TIME, System.currentTimeMillis())
+                .putString(LAST_REFRESH_REASON,
+                        reason == RefreshPolicy.Reason.LOW_MEMORY ? "low_memory" : "scheduled")
+                .putLong(LAST_REFRESH_FREE_MB, freeMb)
+                .apply();
+        closeDrawer();
+        CookieManager.getInstance().flush();
+        showRefreshingPanel();
+        refreshing = true;
+        WebViewRenderProcess renderer = browser.getWebViewRenderProcess();
+        if (renderer == null || !renderer.terminate()) {
+            refreshing = false;
+            destroyBrowser();
+            attachBrowser();
+            loadDashboard();
+        }
+    }
+
+    private void showRefreshingPanel() {
+        refreshingPanelShowing = true;
+        errorMessage.setText(R.string.refreshing);
+        errorAction.setVisibility(View.GONE);
+        errorPanel.setVisibility(View.VISIBLE);
+        handler.removeCallbacks(refreshingTimeout);
+        handler.postDelayed(refreshingTimeout, REFRESHING_PANEL_MAX_MS);
+    }
+
+    private void finishRefreshingPanel() {
+        if (!refreshingPanelShowing) return;
+        refreshingPanelShowing = false;
+        handler.removeCallbacks(refreshingTimeout);
+        errorAction.setVisibility(View.VISIBLE);
+        errorPanel.setVisibility(View.GONE);
+    }
+
+    private void refreshingTimedOut() {
+        if (refreshing && browser != null && visible && !isFinishing() && !isDestroyed()) {
+            refreshing = false; // The renderer-gone callback never came: replace the browser by hand.
+            destroyBrowser();
+            attachBrowser();
+            loadDashboard();
+        }
+        finishRefreshingPanel();
     }
 
     private void reload() {
